@@ -12,6 +12,7 @@ Requires:       libdrm >= 2.4.133
 Requires:       vulkan-loader
 Provides:       mesa-vulkan-drivers = %{version}-%{release}
 Provides:       mesa-vulkan-drivers%{?_isa} = %{version}-%{release}
+Obsoletes:      mesa-vulkan-drivers < %{version}-%{release}
 Conflicts:      mesa-vulkan-drivers
 
 %description
