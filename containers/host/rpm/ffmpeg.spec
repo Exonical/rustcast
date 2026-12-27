@@ -1,5 +1,7 @@
 %global debug_package %{nil}
 %global _lto_cflags %{nil}
+%global _source_filedigest_algorithm 10
+%global _binary_filedigest_algorithm 10
 
 Name:           ffmpeg
 Version:        %{ffmpeg_version}

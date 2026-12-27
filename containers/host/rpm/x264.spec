@@ -1,4 +1,6 @@
 %global debug_package %{nil}
+%global _source_filedigest_algorithm 10
+%global _binary_filedigest_algorithm 10
 
 Name:           x264
 Version:        %{x264_version}

@@ -6,21 +6,21 @@ ARG FLUX_FEATURES=capture-mutter,encoder-ffmpeg,encoder-vulkan,audio-pipewire
 # Mesa 26.x requires libdrm >= 2.4.133 (Rocky 10 ships 2.4.128) and Rocky 10
 # strips VK_KHR_video_* codecs from its stock mesa-vulkan-drivers package.
 ARG LIBDRM_VERSION=2.4.134
-ARG LIBDRM_SHA256=ac5e74d157830eb8bee44c6a6bf3ad49774ef0dd2a72bdad74a8f20308b52a95
+ARG LIBDRM_SHA512=ef2abddea59d1e93c83a48de920431b839ab50d6071ef4da3cf126e7d64ba7b235f2e34e1169d49ad9de2937a0a18acd66bb8d324b067239b1136e0ddbe792a1
 ARG MESA_VERSION=26.3.3
-ARG MESA_SHA256=36d5dd6f96244ceb3ab27e93cd20da63c8c57800151d032955d4d7adc81df025
+ARG MESA_SHA512=cdf57f90f9bec7e9d6480cbce6f449652916c48ff5279cea79ebda1c0e373f5e83044c73fe54555ef36e4a5bfa37ba8864b91726e10d3005a30003c7b6b7760d
 ARG LLVM_VERSION=22.1.8
 ARG SVT_VERSION=22.1.9
-ARG SVT_SHA256=79a519ff20711ed32662105836194c51246ddbe92adccaf80e0f53f547fe7200
+ARG SVT_SHA512=cfb32fa95c8fad27b5aeb8cfbb6d00f7569f7eb6555da53c35e71feabdadcfac98a1ad6c17c6d77ecbdabad55c2cfc85664e1606e227787b38b65fd5cf116578
 ARG SPIRV_HEADERS_VERSION=1.4.370.0
-ARG SPIRV_HEADERS_SHA256=81774784df75dbb93a5eb0561e66e90f656bf412f5ddd232cce7360e13fe0263
+ARG SPIRV_HEADERS_SHA512=fa95da45fca8d2562a129a261927a78668fbbbfc080cf55fd72f20e7f4ead76455cd600feeff68865a28a244726012ef08e63b4abd416162315586917247879a
 ARG X264_VERSION=0.165
 ARG X264_COMMIT=b35605ace3ddf7c1a5d67a2eb553f034aef41d55
-ARG X264_SHA256=6eeb82934e69fd51e043bd8c5b0d152839638d1ce7aa4eea65a3fedcf83ff224
+ARG X264_SHA512=0d5f02bec8880af0fe2787df82df78a667df1f3a0ff72003ac9999e5438da10262590c43388749db2df419ef768679c3f2400e6eb245664d3b8391d4428aeb54
 ARG X265_VERSION=4.2
-ARG X265_SHA256=40b1ea0453e0309f0eba934e0ddf533f8f6295966679e8894e8f1c1c8d5e1210
+ARG X265_SHA512=0c4ded0388b79ecdfe28b7f48da095ecb12a7e1fc7cd92f8d35a850087de562081582de69846a7d64e03889d6b8da620b5fa084dac3ab8734a05552f68bf8623
 ARG FFMPEG_VERSION=7.1.6
-ARG FFMPEG_SHA256=d1406dea139dba8b99409d78222272fe25fe30cc5dad7e11c70874f45e4ed17f
+ARG FFMPEG_SHA512=7f4a8e515fb73c3cba6958d665bbdcb38e9c3a807b936c8bd696b1ade9300afb579f43ea9b207de1ad94861e45d4ed4ccfc84e8d9d6b08b8780f581cebc454db
 
 # Stock Rocky 10 BaseOS + AppStream + CRB only (no EPEL, no RPM Fusion).
 FROM ${ROCKY_IMAGE} AS repos
@@ -32,7 +32,7 @@ RUN dnf -y install dnf-plugins-core \
 # Mesa 26.x's libdrm >= 2.4.133 requirement is satisfied cleanly via dnf.
 FROM repos AS libdrm-rpm
 ARG LIBDRM_VERSION
-ARG LIBDRM_SHA256
+ARG LIBDRM_SHA512
 RUN dnf -y --setopt=install_weak_deps=False install \
       rpm-build meson ninja-build gcc pkgconf-pkg-config curl xz python3 \
       libpciaccess-devel kernel-headers \
@@ -42,7 +42,7 @@ COPY containers/host/rpm/libdrm.spec /root/rpmbuild/SPECS/libdrm.spec
 RUN mkdir -p /root/rpmbuild/SOURCES /rpms \
  && curl -fsSL "https://dri.freedesktop.org/libdrm/libdrm-${LIBDRM_VERSION}.tar.xz" \
       -o "/root/rpmbuild/SOURCES/libdrm-${LIBDRM_VERSION}.tar.xz" \
- && echo "${LIBDRM_SHA256}  /root/rpmbuild/SOURCES/libdrm-${LIBDRM_VERSION}.tar.xz" | sha256sum -c \
+ && echo "${LIBDRM_SHA512}  /root/rpmbuild/SOURCES/libdrm-${LIBDRM_VERSION}.tar.xz" | sha512sum -c \
  && python3 /usr/local/bin/gen-changelog.py \
       --kind libdrm \
       --tarball "/root/rpmbuild/SOURCES/libdrm-${LIBDRM_VERSION}.tar.xz" \
@@ -58,7 +58,7 @@ RUN mkdir -p /root/rpmbuild/SOURCES /rpms \
 # with video codecs enabled (-Dvideo-codecs=all).
 FROM repos AS mesa-rpm
 ARG MESA_VERSION
-ARG MESA_SHA256
+ARG MESA_SHA512
 ARG LLVM_VERSION
 COPY --from=libdrm-rpm /rpms/ /tmp/libdrm-rpms/
 RUN dnf -y --setopt=install_weak_deps=False install \
@@ -83,17 +83,17 @@ RUN curl -fsSL "https://github.com/llvm/llvm-project/archive/refs/tags/llvmorg-$
  && cmake --build /src/libclc/build --parallel \
  && cmake --install /src/libclc/build
 ARG SVT_VERSION
-ARG SVT_SHA256
+ARG SVT_SHA512
 ARG SPIRV_HEADERS_VERSION
-ARG SPIRV_HEADERS_SHA256
+ARG SPIRV_HEADERS_SHA512
 # SPIRV-LLVM-Translator for ANV's OpenCL-C (with_clc) path, matching system llvm.
 RUN curl -fsSL "https://github.com/KhronosGroup/SPIRV-LLVM-Translator/archive/refs/tags/v${SVT_VERSION}.tar.gz" \
       -o svt.tar.gz \
- && echo "${SVT_SHA256}  svt.tar.gz" | sha256sum -c \
+ && echo "${SVT_SHA512}  svt.tar.gz" | sha512sum -c \
  && tar -xzf svt.tar.gz && mv "SPIRV-LLVM-Translator-${SVT_VERSION}" SPIRV-LLVM-Translator \
  && curl -fsSL "https://github.com/KhronosGroup/SPIRV-Headers/archive/refs/tags/vulkan-sdk-${SPIRV_HEADERS_VERSION}.tar.gz" \
       -o spirv-headers.tar.gz \
- && echo "${SPIRV_HEADERS_SHA256}  spirv-headers.tar.gz" | sha256sum -c \
+ && echo "${SPIRV_HEADERS_SHA512}  spirv-headers.tar.gz" | sha512sum -c \
  && tar -xzf spirv-headers.tar.gz && mv "SPIRV-Headers-vulkan-sdk-${SPIRV_HEADERS_VERSION}" SPIRV-Headers \
  && cmake -S /src/SPIRV-LLVM-Translator -B /src/SPIRV-LLVM-Translator/build \
       -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr \
@@ -106,7 +106,7 @@ COPY containers/host/rpm/flux-mesa-vulkan-drivers.spec /root/rpmbuild/SPECS/flux
 RUN mkdir -p /root/rpmbuild/SOURCES /rpms \
  && curl -fsSL "https://archive.mesa3d.org/mesa-${MESA_VERSION}.tar.xz" \
       -o "/root/rpmbuild/SOURCES/mesa-${MESA_VERSION}.tar.xz" \
- && echo "${MESA_SHA256}  /root/rpmbuild/SOURCES/mesa-${MESA_VERSION}.tar.xz" | sha256sum -c \
+ && echo "${MESA_SHA512}  /root/rpmbuild/SOURCES/mesa-${MESA_VERSION}.tar.xz" | sha512sum -c \
  && python3 /usr/local/bin/gen-changelog.py \
       --kind mesa \
       --tarball "/root/rpmbuild/SOURCES/mesa-${MESA_VERSION}.tar.xz" \
@@ -122,7 +122,7 @@ RUN mkdir -p /root/rpmbuild/SOURCES /rpms \
 FROM repos AS x264-rpm
 ARG X264_VERSION
 ARG X264_COMMIT
-ARG X264_SHA256
+ARG X264_SHA512
 RUN dnf -y --setopt=install_weak_deps=False install \
       rpm-build gcc make nasm pkgconf-pkg-config curl bzip2 python3 \
  && dnf clean all
@@ -131,7 +131,7 @@ COPY containers/host/rpm/x264.spec /root/rpmbuild/SPECS/x264.spec
 RUN mkdir -p /root/rpmbuild/SOURCES /rpms \
  && curl -fsSL "https://code.videolan.org/videolan/x264/-/archive/${X264_COMMIT}/x264-${X264_COMMIT}.tar.bz2" \
       -o "/root/rpmbuild/SOURCES/x264-${X264_COMMIT}.tar.bz2" \
- && echo "${X264_SHA256}  /root/rpmbuild/SOURCES/x264-${X264_COMMIT}.tar.bz2" | sha256sum -c \
+ && echo "${X264_SHA512}  /root/rpmbuild/SOURCES/x264-${X264_COMMIT}.tar.bz2" | sha512sum -c \
  && python3 /usr/local/bin/gen-changelog.py \
       --kind x264 \
       --tarball "/root/rpmbuild/SOURCES/x264-${X264_COMMIT}.tar.bz2" \
@@ -148,7 +148,7 @@ RUN mkdir -p /root/rpmbuild/SOURCES /rpms \
 # Upstream x265 built as installable EL10 RPMs (x265-libs + x265-devel).
 FROM repos AS x265-rpm
 ARG X265_VERSION
-ARG X265_SHA256
+ARG X265_SHA512
 RUN dnf -y --setopt=install_weak_deps=False install \
       rpm-build cmake gcc gcc-c++ make nasm numactl-devel curl gzip tar python3 \
  && dnf clean all
@@ -157,7 +157,7 @@ COPY containers/host/rpm/x265.spec /root/rpmbuild/SPECS/x265.spec
 RUN mkdir -p /root/rpmbuild/SOURCES /rpms \
  && curl -fsSL "https://bitbucket.org/multicoreware/x265_git/downloads/x265_${X265_VERSION}.tar.gz" \
       -o "/root/rpmbuild/SOURCES/x265_${X265_VERSION}.tar.gz" \
- && echo "${X265_SHA256}  /root/rpmbuild/SOURCES/x265_${X265_VERSION}.tar.gz" | sha256sum -c \
+ && echo "${X265_SHA512}  /root/rpmbuild/SOURCES/x265_${X265_VERSION}.tar.gz" | sha512sum -c \
  && python3 /usr/local/bin/gen-changelog.py \
       --kind x265 \
       --tarball "/root/rpmbuild/SOURCES/x265_${X265_VERSION}.tar.gz" \
@@ -173,7 +173,7 @@ RUN mkdir -p /root/rpmbuild/SOURCES /rpms \
 # with libx264, libx265, VA-API, and libdrm support (zero EPEL deps).
 FROM repos AS ffmpeg-rpm
 ARG FFMPEG_VERSION
-ARG FFMPEG_SHA256
+ARG FFMPEG_SHA512
 COPY --from=libdrm-rpm /rpms/ /tmp/dep-rpms/
 COPY --from=x264-rpm /rpms/ /tmp/dep-rpms/
 COPY --from=x265-rpm /rpms/ /tmp/dep-rpms/
@@ -188,7 +188,7 @@ COPY containers/host/rpm/ffmpeg.spec /root/rpmbuild/SPECS/ffmpeg.spec
 RUN mkdir -p /root/rpmbuild/SOURCES /rpms \
  && curl -fsSL "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz" \
       -o "/root/rpmbuild/SOURCES/ffmpeg-${FFMPEG_VERSION}.tar.xz" \
- && echo "${FFMPEG_SHA256}  /root/rpmbuild/SOURCES/ffmpeg-${FFMPEG_VERSION}.tar.xz" | sha256sum -c \
+ && echo "${FFMPEG_SHA512}  /root/rpmbuild/SOURCES/ffmpeg-${FFMPEG_VERSION}.tar.xz" | sha512sum -c \
  && python3 /usr/local/bin/gen-changelog.py \
       --kind ffmpeg \
       --tarball "/root/rpmbuild/SOURCES/ffmpeg-${FFMPEG_VERSION}.tar.xz" \
