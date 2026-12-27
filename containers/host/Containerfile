@@ -2,25 +2,232 @@
 ARG ROCKY_IMAGE=docker.io/rockylinux/rockylinux:10
 ARG GO_IMAGE=docker.io/library/golang:1.27
 ARG FLUX_FEATURES=capture-mutter,encoder-ffmpeg,encoder-vulkan,audio-pipewire
-# Mesa 25.3.x — 26.x needs libdrm >= 2.4.133 but Rocky 10 ships 2.4.128.
-ARG MESA_VERSION=25.3.6
-# matches the 25.3.6 release announcement
-ARG MESA_SHA256=59217efeac3b64e7ced958324b9db7494f1e0741aeb22d780276514cc1b8f206
-ARG SVT_VERSION=21.1.9
-ARG SVT_SHA256=e3c292966ad2750fda94ce569e571325fd50b4959c70d32552c6dd249b59dde8
-ARG SPIRV_HEADERS_VERSION=1.4.363.0
-ARG SPIRV_HEADERS_SHA256=5b3a0d099f5c7649e29c0938476c462e71d66ad89a0bde42fa1ba3eb476956c9
+# Upstream EL10 RPMs built directly from source (zero EPEL / RPM Fusion deps).
+# Mesa 26.x requires libdrm >= 2.4.133 (Rocky 10 ships 2.4.128) and Rocky 10
+# strips VK_KHR_video_* codecs from its stock mesa-vulkan-drivers package.
+ARG LIBDRM_VERSION=2.4.134
+ARG LIBDRM_SHA256=ac5e74d157830eb8bee44c6a6bf3ad49774ef0dd2a72bdad74a8f20308b52a95
+ARG MESA_VERSION=26.3.3
+ARG MESA_SHA256=36d5dd6f96244ceb3ab27e93cd20da63c8c57800151d032955d4d7adc81df025
+ARG LLVM_VERSION=22.1.8
+ARG SVT_VERSION=22.1.9
+ARG SVT_SHA256=79a519ff20711ed32662105836194c51246ddbe92adccaf80e0f53f547fe7200
+ARG SPIRV_HEADERS_VERSION=1.4.370.0
+ARG SPIRV_HEADERS_SHA256=81774784df75dbb93a5eb0561e66e90f656bf412f5ddd232cce7360e13fe0263
+ARG X264_VERSION=0.165
+ARG X264_COMMIT=b35605ace3ddf7c1a5d67a2eb553f034aef41d55
+ARG X264_SHA256=6eeb82934e69fd51e043bd8c5b0d152839638d1ce7aa4eea65a3fedcf83ff224
+ARG X265_VERSION=4.2
+ARG X265_SHA256=40b1ea0453e0309f0eba934e0ddf533f8f6295966679e8894e8f1c1c8d5e1210
+ARG FFMPEG_VERSION=7.1.6
+ARG FFMPEG_SHA256=d1406dea139dba8b99409d78222272fe25fe30cc5dad7e11c70874f45e4ed17f
 
+# Stock Rocky 10 BaseOS + AppStream + CRB only (no EPEL, no RPM Fusion).
 FROM ${ROCKY_IMAGE} AS repos
-RUN dnf -y install dnf-plugins-core epel-release \
+RUN dnf -y install dnf-plugins-core \
  && dnf config-manager --set-enabled crb \
- && dnf -y install https://mirrors.rpmfusion.org/free/el/rpmfusion-free-release-10.noarch.rpm \
  && dnf clean all
 
+# Build upstream libdrm as installable EL10 RPMs (libdrm + libdrm-devel) so
+# Mesa 26.x's libdrm >= 2.4.133 requirement is satisfied cleanly via dnf.
+FROM repos AS libdrm-rpm
+ARG LIBDRM_VERSION
+ARG LIBDRM_SHA256
+RUN dnf -y --setopt=install_weak_deps=False install \
+      rpm-build meson ninja-build gcc pkgconf-pkg-config curl xz python3 \
+      libpciaccess-devel kernel-headers \
+ && dnf clean all
+COPY containers/host/rpm/gen-changelog.py /usr/local/bin/gen-changelog.py
+COPY containers/host/rpm/libdrm.spec /root/rpmbuild/SPECS/libdrm.spec
+RUN mkdir -p /root/rpmbuild/SOURCES /rpms \
+ && curl -fsSL "https://dri.freedesktop.org/libdrm/libdrm-${LIBDRM_VERSION}.tar.xz" \
+      -o "/root/rpmbuild/SOURCES/libdrm-${LIBDRM_VERSION}.tar.xz" \
+ && echo "${LIBDRM_SHA256}  /root/rpmbuild/SOURCES/libdrm-${LIBDRM_VERSION}.tar.xz" | sha256sum -c \
+ && python3 /usr/local/bin/gen-changelog.py \
+      --kind libdrm \
+      --tarball "/root/rpmbuild/SOURCES/libdrm-${LIBDRM_VERSION}.tar.xz" \
+      --version "${LIBDRM_VERSION}" \
+      --output /root/rpmbuild/SPECS/libdrm.changelog \
+ && rpmbuild -bb \
+      --define "libdrm_version ${LIBDRM_VERSION}" \
+      --define "changelog_file /root/rpmbuild/SPECS/libdrm.changelog" \
+      /root/rpmbuild/SPECS/libdrm.spec \
+ && cp -a /root/rpmbuild/RPMS/*/*.rpm /rpms/
+
+# Mesa 26.x Vulkan drivers (RADV + ANV) packaged as an installable EL10 RPM
+# with video codecs enabled (-Dvideo-codecs=all).
+FROM repos AS mesa-rpm
+ARG MESA_VERSION
+ARG MESA_SHA256
+ARG LLVM_VERSION
+COPY --from=libdrm-rpm /rpms/ /tmp/libdrm-rpms/
+RUN dnf -y --setopt=install_weak_deps=False install \
+      rpm-build meson ninja-build gcc gcc-c++ cmake pkgconf bison flex curl \
+      python3 python3-mako python3-pyyaml python3-ply \
+      elfutils-libelf-devel libzstd-devel expat-devel zlib-ng-compat-devel \
+      glslang spirv-tools-devel spirv-headers-devel clang clang-devel llvm llvm-devel \
+      opencl-headers xz tar gzip \
+      /tmp/libdrm-rpms/*.rpm \
+ && rm -rf /tmp/libdrm-rpms \
+ && dnf clean all
+WORKDIR /src
+# libclc (LLVM OpenCL builtins) — ANV's clc path needs its libclc.pc; not
+# packaged on EL10, so build it standalone against system clang/llvm.
+RUN curl -fsSL "https://github.com/llvm/llvm-project/archive/refs/tags/llvmorg-${LLVM_VERSION}.tar.gz" \
+      -o llvm-project.tar.gz \
+ && tar -xzf llvm-project.tar.gz "llvm-project-llvmorg-${LLVM_VERSION}/libclc" \
+      --strip-components=1 -C /src \
+ && cmake -S /src/libclc -B /src/libclc/build \
+      -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr \
+      -DLLVM_CONFIG_PATH="$(command -v llvm-config)" \
+ && cmake --build /src/libclc/build --parallel \
+ && cmake --install /src/libclc/build
+ARG SVT_VERSION
+ARG SVT_SHA256
+ARG SPIRV_HEADERS_VERSION
+ARG SPIRV_HEADERS_SHA256
+# SPIRV-LLVM-Translator for ANV's OpenCL-C (with_clc) path, matching system llvm.
+RUN curl -fsSL "https://github.com/KhronosGroup/SPIRV-LLVM-Translator/archive/refs/tags/v${SVT_VERSION}.tar.gz" \
+      -o svt.tar.gz \
+ && echo "${SVT_SHA256}  svt.tar.gz" | sha256sum -c \
+ && tar -xzf svt.tar.gz && mv "SPIRV-LLVM-Translator-${SVT_VERSION}" SPIRV-LLVM-Translator \
+ && curl -fsSL "https://github.com/KhronosGroup/SPIRV-Headers/archive/refs/tags/vulkan-sdk-${SPIRV_HEADERS_VERSION}.tar.gz" \
+      -o spirv-headers.tar.gz \
+ && echo "${SPIRV_HEADERS_SHA256}  spirv-headers.tar.gz" | sha256sum -c \
+ && tar -xzf spirv-headers.tar.gz && mv "SPIRV-Headers-vulkan-sdk-${SPIRV_HEADERS_VERSION}" SPIRV-Headers \
+ && cmake -S /src/SPIRV-LLVM-Translator -B /src/SPIRV-LLVM-Translator/build \
+      -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr \
+      -DLLVM_DIR="$(llvm-config --cmakedir)" \
+      -DLLVM_EXTERNAL_SPIRV_HEADERS_SOURCE_DIR=/src/SPIRV-Headers \
+ && cmake --build /src/SPIRV-LLVM-Translator/build --parallel \
+ && cmake --install /src/SPIRV-LLVM-Translator/build
+COPY containers/host/rpm/gen-changelog.py /usr/local/bin/gen-changelog.py
+COPY containers/host/rpm/flux-mesa-vulkan-drivers.spec /root/rpmbuild/SPECS/flux-mesa-vulkan-drivers.spec
+RUN mkdir -p /root/rpmbuild/SOURCES /rpms \
+ && curl -fsSL "https://archive.mesa3d.org/mesa-${MESA_VERSION}.tar.xz" \
+      -o "/root/rpmbuild/SOURCES/mesa-${MESA_VERSION}.tar.xz" \
+ && echo "${MESA_SHA256}  /root/rpmbuild/SOURCES/mesa-${MESA_VERSION}.tar.xz" | sha256sum -c \
+ && python3 /usr/local/bin/gen-changelog.py \
+      --kind mesa \
+      --tarball "/root/rpmbuild/SOURCES/mesa-${MESA_VERSION}.tar.xz" \
+      --version "${MESA_VERSION}" \
+      --output /root/rpmbuild/SPECS/flux-mesa-vulkan-drivers.changelog \
+ && rpmbuild -bb \
+      --define "mesa_version ${MESA_VERSION}" \
+      --define "changelog_file /root/rpmbuild/SPECS/flux-mesa-vulkan-drivers.changelog" \
+      /root/rpmbuild/SPECS/flux-mesa-vulkan-drivers.spec \
+ && cp -a /root/rpmbuild/RPMS/*/*.rpm /rpms/
+
+# Upstream x264 built as installable EL10 RPMs (x264-libs + x264-devel).
+FROM repos AS x264-rpm
+ARG X264_VERSION
+ARG X264_COMMIT
+ARG X264_SHA256
+RUN dnf -y --setopt=install_weak_deps=False install \
+      rpm-build gcc make nasm pkgconf-pkg-config curl bzip2 python3 \
+ && dnf clean all
+COPY containers/host/rpm/gen-changelog.py /usr/local/bin/gen-changelog.py
+COPY containers/host/rpm/x264.spec /root/rpmbuild/SPECS/x264.spec
+RUN mkdir -p /root/rpmbuild/SOURCES /rpms \
+ && curl -fsSL "https://code.videolan.org/videolan/x264/-/archive/${X264_COMMIT}/x264-${X264_COMMIT}.tar.bz2" \
+      -o "/root/rpmbuild/SOURCES/x264-${X264_COMMIT}.tar.bz2" \
+ && echo "${X264_SHA256}  /root/rpmbuild/SOURCES/x264-${X264_COMMIT}.tar.bz2" | sha256sum -c \
+ && python3 /usr/local/bin/gen-changelog.py \
+      --kind x264 \
+      --tarball "/root/rpmbuild/SOURCES/x264-${X264_COMMIT}.tar.bz2" \
+      --version "${X264_VERSION}" \
+      --commit "${X264_COMMIT}" \
+      --output /root/rpmbuild/SPECS/x264.changelog \
+ && rpmbuild -bb \
+      --define "x264_version ${X264_VERSION}" \
+      --define "x264_commit ${X264_COMMIT}" \
+      --define "changelog_file /root/rpmbuild/SPECS/x264.changelog" \
+      /root/rpmbuild/SPECS/x264.spec \
+ && cp -a /root/rpmbuild/RPMS/*/*.rpm /rpms/
+
+# Upstream x265 built as installable EL10 RPMs (x265-libs + x265-devel).
+FROM repos AS x265-rpm
+ARG X265_VERSION
+ARG X265_SHA256
+RUN dnf -y --setopt=install_weak_deps=False install \
+      rpm-build cmake gcc gcc-c++ make nasm numactl-devel curl gzip tar python3 \
+ && dnf clean all
+COPY containers/host/rpm/gen-changelog.py /usr/local/bin/gen-changelog.py
+COPY containers/host/rpm/x265.spec /root/rpmbuild/SPECS/x265.spec
+RUN mkdir -p /root/rpmbuild/SOURCES /rpms \
+ && curl -fsSL "https://bitbucket.org/multicoreware/x265_git/downloads/x265_${X265_VERSION}.tar.gz" \
+      -o "/root/rpmbuild/SOURCES/x265_${X265_VERSION}.tar.gz" \
+ && echo "${X265_SHA256}  /root/rpmbuild/SOURCES/x265_${X265_VERSION}.tar.gz" | sha256sum -c \
+ && python3 /usr/local/bin/gen-changelog.py \
+      --kind x265 \
+      --tarball "/root/rpmbuild/SOURCES/x265_${X265_VERSION}.tar.gz" \
+      --version "${X265_VERSION}" \
+      --output /root/rpmbuild/SPECS/x265.changelog \
+ && rpmbuild -bb \
+      --define "x265_version ${X265_VERSION}" \
+      --define "changelog_file /root/rpmbuild/SPECS/x265.changelog" \
+      /root/rpmbuild/SPECS/x265.spec \
+ && cp -a /root/rpmbuild/RPMS/*/*.rpm /rpms/
+
+# Upstream FFmpeg built as installable EL10 RPMs (ffmpeg-libs + ffmpeg-devel)
+# with libx264, libx265, VA-API, and libdrm support (zero EPEL deps).
+FROM repos AS ffmpeg-rpm
+ARG FFMPEG_VERSION
+ARG FFMPEG_SHA256
+COPY --from=libdrm-rpm /rpms/ /tmp/dep-rpms/
+COPY --from=x264-rpm /rpms/ /tmp/dep-rpms/
+COPY --from=x265-rpm /rpms/ /tmp/dep-rpms/
+RUN dnf -y --setopt=install_weak_deps=False install \
+      rpm-build gcc make nasm pkgconf-pkg-config curl xz python3 \
+      libva-devel \
+      /tmp/dep-rpms/*.rpm \
+ && rm -rf /tmp/dep-rpms \
+ && dnf clean all
+COPY containers/host/rpm/gen-changelog.py /usr/local/bin/gen-changelog.py
+COPY containers/host/rpm/ffmpeg.spec /root/rpmbuild/SPECS/ffmpeg.spec
+RUN mkdir -p /root/rpmbuild/SOURCES /rpms \
+ && curl -fsSL "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz" \
+      -o "/root/rpmbuild/SOURCES/ffmpeg-${FFMPEG_VERSION}.tar.xz" \
+ && echo "${FFMPEG_SHA256}  /root/rpmbuild/SOURCES/ffmpeg-${FFMPEG_VERSION}.tar.xz" | sha256sum -c \
+ && python3 /usr/local/bin/gen-changelog.py \
+      --kind ffmpeg \
+      --tarball "/root/rpmbuild/SOURCES/ffmpeg-${FFMPEG_VERSION}.tar.xz" \
+      --version "${FFMPEG_VERSION}" \
+      --output /root/rpmbuild/SPECS/ffmpeg.changelog \
+ && rpmbuild -bb \
+      --define "ffmpeg_version ${FFMPEG_VERSION}" \
+      --define "changelog_file /root/rpmbuild/SPECS/ffmpeg.changelog" \
+      /root/rpmbuild/SPECS/ffmpeg.spec \
+ && cp -a /root/rpmbuild/RPMS/*/*.rpm /rpms/
+
+# Exportable stage with Mesa 26.x + libdrm EL10 RPMs:
+#   podman build -f containers/host/Containerfile --target mesa-rpms --output type=local,dest=./rpms .
+FROM scratch AS mesa-rpms
+COPY --from=libdrm-rpm /rpms/ /
+COPY --from=mesa-rpm /rpms/ /
+
+# Exportable stage with all built EL10 RPMs (libdrm, Mesa 26.x, x264, x265, FFmpeg):
+#   podman build -f containers/host/Containerfile --target rpms --output type=local,dest=./rpms .
+FROM scratch AS rpms
+COPY --from=libdrm-rpm /rpms/ /
+COPY --from=mesa-rpm /rpms/ /
+COPY --from=x264-rpm /rpms/ /
+COPY --from=x265-rpm /rpms/ /
+COPY --from=ffmpeg-rpm /rpms/ /
+
 FROM repos AS builder
+COPY --from=libdrm-rpm /rpms/ /tmp/rpms/
+COPY --from=x264-rpm /rpms/ /tmp/rpms/
+COPY --from=x265-rpm /rpms/ /tmp/rpms/
+COPY --from=ffmpeg-rpm /rpms/ /tmp/rpms/
 RUN dnf -y --setopt=install_weak_deps=False install \
       gcc gcc-c++ make cmake clang clang-devel llvm-devel pkgconf-pkg-config curl \
-      pipewire-devel ffmpeg-devel x264-devel opus-devel pam-devel \
+      pipewire-devel opus-devel pam-devel \
+      /tmp/rpms/libdrm-*.rpm \
+      /tmp/rpms/x264-*.rpm \
+      /tmp/rpms/x265-*.rpm \
+      /tmp/rpms/ffmpeg-*.rpm \
+ && rm -rf /tmp/rpms \
  && dnf clean all
 ENV RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo PATH=/opt/cargo/bin:$PATH
 WORKDIR /src/flux
@@ -45,69 +252,8 @@ COPY flux-web/*.go ./
 RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
     CGO_ENABLED=0 go build -trimpath -o /out/flux-web .
 
-# Mesa's Vulkan drivers built with video codecs enabled — Rocky 10 builds mesa
-# without VK_KHR_video_* (patented-codec strip), so RADV hardware encode needs
-# an upstream build.
-FROM repos AS mesa
-ARG MESA_VERSION
-ARG MESA_SHA256
-RUN dnf -y --setopt=install_weak_deps=False install \
-      meson ninja-build gcc gcc-c++ cmake pkgconf bison flex \
-      python3-mako python3-pyyaml python3-ply \
-      libdrm-devel elfutils-libelf-devel libzstd-devel expat-devel zlib-ng-compat-devel \
-      glslang spirv-tools-devel spirv-headers-devel clang clang-devel llvm llvm-devel \
-      opencl-headers xz tar gzip \
- && dnf clean all
-WORKDIR /src
-# libclc (LLVM OpenCL builtins) — ANV's clc path needs its libclc.pc; not
-# packaged on EL10, so build it standalone against system clang/llvm 21.
-RUN curl -fsSL "https://github.com/llvm/llvm-project/archive/refs/tags/llvmorg-21.1.8.tar.gz" \
-      -o llvm-project.tar.gz \
- && tar -xzf llvm-project.tar.gz "llvm-project-llvmorg-21.1.8/libclc" \
-      --strip-components=1 -C /src \
- && cmake -S /src/libclc -B /src/libclc/build \
-      -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr \
-      -DLLVM_CONFIG_PATH="$(command -v llvm-config)" \
- && cmake --build /src/libclc/build --parallel \
- && cmake --install /src/libclc/build
-ARG SVT_VERSION
-ARG SVT_SHA256
-ARG SPIRV_HEADERS_VERSION
-ARG SPIRV_HEADERS_SHA256
-# SPIRV-LLVM-Translator for ANV's OpenCL-C (with_clc) path; EL10 only ships the
-# llvm15 translator, so build the llvm21 tag against system llvm-devel.
-RUN curl -fsSL "https://github.com/KhronosGroup/SPIRV-LLVM-Translator/archive/refs/tags/v${SVT_VERSION}.tar.gz" \
-      -o svt.tar.gz \
- && echo "${SVT_SHA256}  svt.tar.gz" | sha256sum -c \
- && tar -xzf svt.tar.gz && mv "SPIRV-LLVM-Translator-${SVT_VERSION}" SPIRV-LLVM-Translator \
- && curl -fsSL "https://github.com/KhronosGroup/SPIRV-Headers/archive/refs/tags/vulkan-sdk-${SPIRV_HEADERS_VERSION}.tar.gz" \
-      -o spirv-headers.tar.gz \
- && echo "${SPIRV_HEADERS_SHA256}  spirv-headers.tar.gz" | sha256sum -c \
- && tar -xzf spirv-headers.tar.gz && mv "SPIRV-Headers-vulkan-sdk-${SPIRV_HEADERS_VERSION}" SPIRV-Headers \
- && cmake -S /src/SPIRV-LLVM-Translator -B /src/SPIRV-LLVM-Translator/build \
-      -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr \
-      -DLLVM_DIR="$(llvm-config --cmakedir)" \
-      -DLLVM_EXTERNAL_SPIRV_HEADERS_SOURCE_DIR=/src/SPIRV-Headers \
- && cmake --build /src/SPIRV-LLVM-Translator/build --parallel \
- && cmake --install /src/SPIRV-LLVM-Translator/build
-RUN curl -fsSLO "https://archive.mesa3d.org/mesa-${MESA_VERSION}.tar.xz" \
- && echo "${MESA_SHA256}  mesa-${MESA_VERSION}.tar.xz" | sha256sum -c \
- && tar -xf "mesa-${MESA_VERSION}.tar.xz" \
- && mv "mesa-${MESA_VERSION}" mesa
-WORKDIR /src/mesa
-RUN meson setup build -Dprefix=/usr -Dbuildtype=release -Db_ndebug=true \
-      -Dplatforms= -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dopengl=false \
-      -Dgles1=disabled -Dgles2=disabled \
-      -Dgallium-drivers= -Dvulkan-drivers=amd,intel -Dvulkan-layers= \
-      -Dintel-rt=disabled \
-      -Dvideo-codecs=all -Dllvm=enabled -Dmesa-clc=enabled \
-      -Dtools= -Dbuild-tests=false -Dlibunwind=disabled -Dlmsensors=disabled \
-      -Dvalgrind=disabled -Dzstd=enabled \
- && ninja -C build \
- && DESTDIR=/out ninja -C build install \
- && rm -f /out/usr/share/drirc.d/00-mesa-defaults.conf
-
 FROM repos AS runtime
+COPY --from=rpms / /tmp/rpms/
 RUN dnf -y --setopt=install_weak_deps=False install \
       systemd dbus-daemon dbus-tools procps-ng iproute which glib2 dconf polkit xdg-user-dirs \
       gnome-shell mutter gnome-session gnome-session-wayland-session gnome-settings-daemon \
@@ -117,10 +263,14 @@ RUN dnf -y --setopt=install_weak_deps=False install \
       vulkan-loader vulkan-tools \
       google-noto-sans-fonts google-noto-sans-mono-fonts dejavu-sans-fonts \
       redhat-text-vf-fonts redhat-mono-vf-fonts \
-      ffmpeg-libs x264-libs \
       sssd sssd-ldap openldap-clients \
+      /tmp/rpms/libdrm-[0-9]*.rpm \
+      /tmp/rpms/flux-mesa-vulkan-drivers-*.rpm \
+      /tmp/rpms/x264-libs-*.rpm \
+      /tmp/rpms/x265-libs-*.rpm \
+      /tmp/rpms/ffmpeg-libs-*.rpm \
+ && rm -rf /tmp/rpms \
  && dnf clean all
-COPY --from=mesa /out/usr/ /usr/
 COPY containers/host/rootfs/ /
 # authentik platform agent (repo file comes from the rootfs copy above).
 RUN dnf -y --setopt=install_weak_deps=False install \
